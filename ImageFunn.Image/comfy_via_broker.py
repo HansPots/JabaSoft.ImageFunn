@@ -19,6 +19,7 @@ from typing import Callable
 BROKER = os.environ.get("IMAGEFUNN_BROKER", "http://localhost:5310")
 MODEL = "comfy_a14b"
 WERKSTROOM = "wan22_a14b_i2v"
+WERKSTROOM_EIND = "wan22_a14b_flf2v"  # van beginbeeld naar eindbeeld
 FPS = 16
 
 
@@ -67,20 +68,27 @@ def animeer(
     onderdeel: str,
     meld: Callable[[str, float], None],
     gestopt: Callable[[], bool],
+    tussenbeelden: int = 2,
+    eindbeeld: str | None = None,
 ) -> str:
-    """Laat één scène maken en geeft het pad van de MP4 (in de uitvoermap van ComfyUI). Gooit een fout bij mislukken."""
+    """Laat één scène maken en geeft het pad van de MP4 (in de uitvoermap van ComfyUI). Gooit een fout bij mislukken.
+    Met een eindbeeld eindigt de video op dat beeld (werkstroom begin- en eindbeeld)."""
+    invoer = {
+        "bronbeeld": bronbeeld,
+        "prompt": prompt,
+        "seconden": seconden,
+        "breedte": breedte // 16 * 16,
+        "hoogte": hoogte // 16 * 16,
+        "seed": seed,
+        "tussenbeelden": tussenbeelden,
+    }
+    if eindbeeld:
+        invoer["eindbeeld"] = eindbeeld
     taak = _vraag(
         "/api/comfy/taak",
         {
-            "werkstroom": WERKSTROOM,
-            "invoer": {
-                "bronbeeld": bronbeeld,
-                "prompt": prompt,
-                "seconden": seconden,
-                "breedte": breedte // 16 * 16,
-                "hoogte": hoogte // 16 * 16,
-                "seed": seed,
-            },
+            "werkstroom": WERKSTROOM_EIND if eindbeeld else WERKSTROOM,
+            "invoer": invoer,
             "applicatie": "ImageFunn",
             "onderdeel": onderdeel,
         },

@@ -149,6 +149,11 @@ class Opdracht(BaseModel):
     frames: int = Field(97, ge=9, le=161)
     # Welk videomodel (sleutel uit videomodellen.MODELLEN). Geldt voor soort "video" en "film".
     videomodel: str = videomodellen.STANDAARD
+    # Alleen bij comfy_a14b: tussenbeelden (RIFE) maal dit aantal; 1 = geen, 2 = 32 beelden per seconde.
+    tussenbeelden: int = Field(2, ge=1, le=4)
+    # Alleen bij comfy_a14b in de modus "sleutelbeelden": elke scène loopt van zijn eigen sleutelbeeld naar dat van de
+    # volgende scène (begin- en eindbeeld), zodat de scènes op elkaar aansluiten. De laatste scène heeft geen eindbeeld.
+    naar_volgend: bool = True
     # Welk beeldmodel: "juggernaut", "realvis", "flux", "zimage" of "fluxdev"; leeg = de standaard van de service.
     # Bijsturen kan niet met FLUX.1-schnell (valt terug op RealVisXL); de cast-gelijkenis (IP-Adapter) werkt alleen met SDXL.
     beeldmodel: str = ""
@@ -1313,6 +1318,12 @@ def _draai_film(taak: Taak) -> None:
                 if comfy:
                     bron_pad = scenemap / f"bron_{i}.png"
                     start.save(bron_pad)
+                    eind_pad = None
+                    if o.modus == "sleutelbeelden" and o.naar_volgend and i + 1 < n:
+                        eind = sleutel.get(i + 1) or _startbeeld(scenes[i + 1])
+                        if eind is not None:
+                            eind_pad = scenemap / f"eind_{i}.png"
+                            eind.convert("RGB").resize((breedte, hoogte), Image.LANCZOS).save(eind_pad)
 
                     def comfy_meld(stand: str, voortgang: float, teller=teller, sc_=sc) -> None:
                         taak.stap = f"{teller}: {stand or 'ComfyUI'}"
@@ -1322,7 +1333,8 @@ def _draai_film(taak: Taak) -> None:
                     try:
                         mp4 = comfy_via_broker.animeer(
                             str(bron_pad), _animatieprompt(sc, stijl), sc.seconden, breedte, hoogte, basis_seed + i,
-                            f"Film: {teller}", comfy_meld, lambda: taak.stop)
+                            f"Film: {teller}", comfy_meld, lambda: taak.stop, o.tussenbeelden,
+                            str(eind_pad) if eind_pad else None)
                     except RuntimeError:
                         controleer_stop()
                         raise
@@ -1346,9 +1358,11 @@ def _draai_film(taak: Taak) -> None:
             # Samenvoegen, met een zachte overgang waar dat gevraagd is.
             taak.fase = "samenvoegen"
             taak.stap = "Film samenvoegen…"
-            overlap = 12 if o.overgang == "zacht" else 0
+            # Een zachte overgang duurt een halve seconde (12 beelden bij 24 per seconde, zoals altijd).
+            fps_film = comfy_via_broker.FPS * o.tussenbeelden if comfy else 24
+            overlap = round(fps_film / 2) if o.overgang == "zacht" else 0
             uit = map_ / "film.mp4"
-            schrijver = _video_schrijver(uit, comfy_via_broker.FPS if comfy else 24, CRF_EIND)
+            schrijver = _video_schrijver(uit, fps_film, CRF_EIND)
             try:
                 tail = None
                 for idx, sc in enumerate(scenes):
