@@ -39,6 +39,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+import comfy_via_broker
 import service_modellen
 import vergroten
 import videomodellen
@@ -99,7 +100,8 @@ JUGGERNAUT_CACHE = Path(__file__).parent / "modellen" / "juggernaut_unet_fp16.sa
 
 # De versie van deze code: het tijdstip waarop service.py voor het laatst gewijzigd is. ImageFunn.App vergelijkt dit
 # met het bestand op schijf en start de service opnieuw als er een nieuwere versie ligt dan die draait.
-VERSIE = int(max(Path(m).stat().st_mtime for m in (__file__, videomodellen.__file__, service_modellen.__file__, vergroten.__file__)))
+VERSIE = int(max(Path(m).stat().st_mtime for m in (__file__, videomodellen.__file__, service_modellen.__file__, vergroten.__file__,
+                                                   comfy_via_broker.__file__)))
 
 Status = Literal["wachtend", "bezig", "klaar", "mislukt"]
 
@@ -179,7 +181,8 @@ class Opdracht(BaseModel):
     @field_validator("videomodel")
     @classmethod
     def _bekend_videomodel(cls, waarde: str) -> str:
-        return waarde if waarde in videomodellen.MODELLEN else videomodellen.STANDAARD
+        # comfy_a14b: Wan 2.2 A14B via ComfyUI en de broker (alleen bij Film maken; zie comfy_via_broker).
+        return waarde if waarde in videomodellen.MODELLEN or waarde == comfy_via_broker.MODEL else videomodellen.STANDAARD
 
 
 class Taak:
@@ -1201,11 +1204,15 @@ def _draai_film(taak: Taak) -> None:
                 if _bestaat_pad(scenes[i].sleutel):
                     sleutel[i] = Image.open(scenes[i].sleutel).convert("RGB")  # een eerder (goedgekeurd) beeld
             nodig = [i for i in gebruik if i not in sleutel]
-            vm = videomodellen.kies(o.videomodel)
+            # A14B via ComfyUI: het animeren gebeurt in ComfyUI (via de broker), niet hier; Wan 5B dient alleen voor
+            # de maatregels (veelvouden, stappenteller) en wordt niet geladen.
+            comfy = o.videomodel == comfy_via_broker.MODEL
+            werkplaats_zelf = False
+            vm = videomodellen.kies(videomodellen.STANDAARD if comfy else o.videomodel)
             # Ruwe gewichten voor de voortgang, in "sleutelbeelden": een scène animeren kost er ongeveer 6 (met de
             # snelle Wan 1), de teksten van alle scènes omzetten samen ongeveer 1 plus een kwart per scène.
-            per_scene = 6 if vm.stappen >= 10 else 1
-            tekst_eenheden = (1 + 0.25 * len(te_doen)) if te_doen else 0
+            per_scene = 6 if comfy or vm.stappen >= 10 else 1
+            tekst_eenheden = (1 + 0.25 * len(te_doen)) if te_doen and not comfy else 0
             eenheden_totaal = len(nodig) + tekst_eenheden + per_scene * len(te_doen)
             klaar_eenheden = 0.0
 
@@ -1223,8 +1230,9 @@ def _draai_film(taak: Taak) -> None:
             taak.fase = "sleutelbeelden" if nodig else "model"
             sleutel.update(_maak_sleutelbeelden(taak, nodig, scenemap, basis_seed, na_beeld))
 
-            breedte = max(256, o.breedte // vm.maat * vm.maat)
-            hoogte = max(256, o.hoogte // vm.maat * vm.maat)
+            maat = 16 if comfy else vm.maat
+            breedte = max(256, o.breedte // maat * maat)
+            hoogte = max(256, o.hoogte // maat * maat)
             stijl = o.stijl.strip()
             stappen = vm.stappen
 
@@ -1240,7 +1248,14 @@ def _draai_film(taak: Taak) -> None:
                     stappen=stappen, seed=basis_seed + i, bron=bron,
                 )
 
-            if te_doen:
+            if te_doen and comfy:
+                # Eerst het eigen beeldmodel (de sleutelbeelden) loslaten: de broker kan de service tijdens een
+                # opdracht niet ontladen. Dan ComfyUI geladen houden voor de hele film (werkplaats van de broker).
+                taak.fase = "model"
+                _ontlaad_alles()
+                werkplaats_zelf = comfy_via_broker.open_werkplaats(lambda t: setattr(taak, "stap", t))
+                taak.fase = "scenes"
+            elif te_doen:
                 taak.fase = "model"
                 taak.stap = "Videomodel laden… (de eerste keer duurt dit langer)"
                 pipe = _laad_videopijplijn(lambda t: setattr(taak, "stap", t), True, o.videomodel)
@@ -1294,12 +1309,32 @@ def _draai_film(taak: Taak) -> None:
                     zet_voortgang(per_scene * (st + 1) / stappen)
                     return kwargs
 
-                beelden = vm.roep_aan(pipe, **aanroep(i, start), stap_klaar=stap_klaar)
-                controleer_stop()
-
-                taak.stap = f"{teller}: opslaan"
                 pad = scenemap / f"scene_{i}.mp4"
-                _schrijf_video(beelden, pad, vm.fps, CRF_SCENE)
+                if comfy:
+                    bron_pad = scenemap / f"bron_{i}.png"
+                    start.save(bron_pad)
+
+                    def comfy_meld(stand: str, voortgang: float, teller=teller, sc_=sc) -> None:
+                        taak.stap = f"{teller}: {stand or 'ComfyUI'}"
+                        sc_.voortgang = voortgang
+                        zet_voortgang(per_scene * voortgang)
+
+                    try:
+                        mp4 = comfy_via_broker.animeer(
+                            str(bron_pad), _animatieprompt(sc, stijl), sc.seconden, breedte, hoogte, basis_seed + i,
+                            f"Film: {teller}", comfy_meld, lambda: taak.stop)
+                    except RuntimeError:
+                        controleer_stop()
+                        raise
+                    controleer_stop()
+                    shutil.copyfile(mp4, pad)
+                    beelden = iio.imread(pad)
+                else:
+                    beelden = vm.roep_aan(pipe, **aanroep(i, start), stap_klaar=stap_klaar)
+                    controleer_stop()
+
+                    taak.stap = f"{teller}: opslaan"
+                    _schrijf_video(beelden, pad, vm.fps, CRF_SCENE)
                 sc.bestand = str(pad)
                 sc.status = "klaar"
                 sc.voortgang = 1.0
@@ -1313,7 +1348,7 @@ def _draai_film(taak: Taak) -> None:
             taak.stap = "Film samenvoegen…"
             overlap = 12 if o.overgang == "zacht" else 0
             uit = map_ / "film.mp4"
-            schrijver = _video_schrijver(uit, 24, CRF_EIND)
+            schrijver = _video_schrijver(uit, comfy_via_broker.FPS if comfy else 24, CRF_EIND)
             try:
                 tail = None
                 for idx, sc in enumerate(scenes):
@@ -1361,6 +1396,10 @@ def _draai_film(taak: Taak) -> None:
             for sc in scenes:
                 if sc.status == "bezig":
                     sc.status = "mislukt"
+        finally:
+            # Opende deze film de werkplaats, dan ook weer sluiten (ComfyUI stopt, de kaart is vrij).
+            if locals().get("werkplaats_zelf"):
+                comfy_via_broker.sluit_werkplaats()
 
 
 _laatst_gebruikt = time.monotonic()
