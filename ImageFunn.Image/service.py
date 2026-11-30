@@ -42,7 +42,7 @@ from pydantic import BaseModel, Field, field_validator
 import comfy_via_broker
 import service_modellen
 import vergroten
-import videomodellen
+import modelversie
 
 # Moet vóór de eerste torch-import staan: voorkomt dat het GPU-geheugen versnippert (FLUX liep daar op 12 GB tegenaan).
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -100,7 +100,7 @@ JUGGERNAUT_CACHE = Path(__file__).parent / "modellen" / "juggernaut_unet_fp16.sa
 
 # De versie van deze code: het tijdstip waarop service.py voor het laatst gewijzigd is. ImageFunn.App vergelijkt dit
 # met het bestand op schijf en start de service opnieuw als er een nieuwere versie ligt dan die draait.
-VERSIE = int(max(Path(m).stat().st_mtime for m in (__file__, videomodellen.__file__, service_modellen.__file__, vergroten.__file__,
+VERSIE = int(max(Path(m).stat().st_mtime for m in (__file__, modelversie.__file__, service_modellen.__file__, vergroten.__file__,
                                                    comfy_via_broker.__file__)))
 
 Status = Literal["wachtend", "bezig", "klaar", "mislukt"]
@@ -134,6 +134,12 @@ class Scene(BaseModel):
     plek_ref: str | None = None
     voorwerp_ref: str | None = None
     sleutel: str | None = None  # het sleutelbeeld (png) waarmee deze scène begint
+    # De voorvertoning (fase 1): een grove video met dezelfde beweging en hetzelfde kader als de echte scène, en de
+    # tussenstand (.latent) waarmee fase 2 precies die scène afmaakt. vingerafdruk = waarmee de tussenstand gemaakt is
+    # (prompt, beelden, maat, duur, kwaliteit, seed); verandert er iets, dan is hij niet meer bruikbaar.
+    voorvertoning: str | None = None
+    tussenstand: str | None = None
+    vingerafdruk: str | None = None
 
 
 class Opdracht(BaseModel):
@@ -143,16 +149,23 @@ class Opdracht(BaseModel):
     hoogte: int = Field(1024, ge=256, le=2048)
     stappen: int | None = None
     seed: int | None = None
-    # "video": het beeld in bron_beeld laten bewegen (beeld naar video); zonder bron_beeld wordt het tekst naar video.
+    # "video" maakt de service zelf niet meer: video's komen van Wan 2.2 A14B via ComfyUI (de Brug vraagt dat rechtstreeks
+    # aan de broker en zet het resultaat als map met meta.json in de uitvoer). De soort blijft voor die mappen.
     soort: Literal["beeld", "video", "film", "sleutelbeelden", "cast"] = "beeld"
     bron_beeld: str | None = None
-    frames: int = Field(97, ge=9, le=161)
-    # Welk videomodel (sleutel uit videomodellen.MODELLEN). Geldt voor soort "video" en "film".
-    videomodel: str = videomodellen.STANDAARD
-    # Alleen bij comfy_a14b: tussenbeelden (RIFE) maal dit aantal; 1 = geen, 2 = 32 beelden per seconde.
+    # Geen bovengrens: een A14B-video van 6 seconden met tussenbeelden heeft er 193, en met een grens van 161 viel die
+    # stilletjes uit de lijst "Eerder gemaakt" (de meta.json was dan ongeldig).
+    frames: int = Field(97, ge=1)
+    # Videomodel is altijd Wan 2.2 A14B via ComfyUI (zie comfy_via_broker). "snel" = 4-stappen-LoRA Lightning (2+2),
+    # "goed" = de expert voor hoge ruis zonder LoRA met guidance (3+3), trager en levendiger.
+    kwaliteit: Literal["snel", "goed"] = "snel"
+    # Alleen bij soort "film": eerst van elke scène alleen de voorvertoning (fase 1, de expert voor hoge ruis). Een
+    # volgende film-opdracht zonder deze vlag maakt de scènes af vanaf precies die tussenstand.
+    alleen_voorvertoning: bool = False
+    # Tussenbeelden (RIFE) maal dit aantal; 1 = geen, 2 = 32 beelden per seconde.
     tussenbeelden: int = Field(2, ge=1, le=4)
-    # Alleen bij comfy_a14b in de modus "sleutelbeelden": elke scène loopt van zijn eigen sleutelbeeld naar dat van de
-    # volgende scène (begin- en eindbeeld), zodat de scènes op elkaar aansluiten. De laatste scène heeft geen eindbeeld.
+    # In de modus "sleutelbeelden": elke scène loopt van zijn eigen sleutelbeeld naar dat van de volgende scène (begin-
+    # en eindbeeld), zodat de scènes op elkaar aansluiten. De laatste scène heeft geen eindbeeld.
     naar_volgend: bool = True
     # Welk beeldmodel: "juggernaut", "realvis", "flux", "zimage" of "fluxdev"; leeg = de standaard van de service.
     # Bijsturen kan niet met FLUX.1-schnell (valt terug op RealVisXL); de cast-gelijkenis (IP-Adapter) werkt alleen met SDXL.
@@ -183,11 +196,6 @@ class Opdracht(BaseModel):
     def _bekend_beeldmodel(cls, waarde: str) -> str:
         return _beeldmodel(waarde) if waarde else ""
 
-    @field_validator("videomodel")
-    @classmethod
-    def _bekend_videomodel(cls, waarde: str) -> str:
-        # comfy_a14b: Wan 2.2 A14B via ComfyUI en de broker (alleen bij Film maken; zie comfy_via_broker).
-        return waarde if waarde in videomodellen.MODELLEN or waarde == comfy_via_broker.MODEL else videomodellen.STANDAARD
 
 
 class Taak:
@@ -224,7 +232,8 @@ class Taak:
             "soort": self.opdracht.soort,
             "bron_beeld": self.opdracht.bron_beeld,
             "frames": self.opdracht.frames,
-            "videomodel": self.opdracht.videomodel,
+            "videomodel": comfy_via_broker.MODEL,
+            "kwaliteit": self.opdracht.kwaliteit,
             "beeldmodel": self.opdracht.beeldmodel,
             "seed": self.seed,
             "scenes": [sc.model_dump() for sc in self.opdracht.scenes],
@@ -244,9 +253,6 @@ _wachtrij_slot = threading.Lock()  # één beeld tegelijk: de GPU is maar één 
 _pipe = None
 _pipe_model = ""  # welk beeldmodel er in _pipe staat
 _vraag_model = ""  # welk beeldmodel de lopende opdracht wil (de service draait één opdracht tegelijk)
-_video_pipe = None  # tekst naar video (de pijplijn van het gekozen videomodel, zie videomodellen.py)
-_video_i2v = None  # beeld naar video, deelt de onderdelen van _video_pipe
-_video_model = ""  # welk videomodel er in _video_pipe staat (sleutel uit videomodellen.MODELLEN)
 REALVIS_ID = "SG161222/RealVisXL_V5.0"
 _ip_beschikbaar = False  # is de IP-Adapter (voorbeeldbeeld voor dezelfde personages) bij SDXL geladen?
 _pipe_slot = threading.Lock()
@@ -289,7 +295,7 @@ def _laad_juggernaut_unet(meld):
     from diffusers import UNet2DConditionModel
 
     # Juggernaut heeft dezelfde opbouw als elk SDXL-netwerk; de beschrijving daarvan komt uit RealVisXL (al aanwezig).
-    config = UNet2DConditionModel.load_config(REALVIS_ID, subfolder="unet", revision=videomodellen.revisie(REALVIS_ID))
+    config = UNet2DConditionModel.load_config(REALVIS_ID, subfolder="unet", revision=modelversie.revisie(REALVIS_ID))
 
     def lege_unet():
         # In fp16 opbouwen: het standaardtype fp32 zou eerst 10 GB RAM vragen.
@@ -350,7 +356,6 @@ def _laad_pijplijn(meld):
                 return _pipe
             meld("Ander beeldmodel: het huidige wordt losgelaten…")
             _geef_beeld_vrij()
-        _geef_video_vrij()
 
         import torch
 
@@ -382,22 +387,22 @@ def _laad_pijplijn(meld):
 
                 encoder = CLIPVisionModelWithProjection.from_pretrained(
                     "h94/IP-Adapter", subfolder="models/image_encoder", torch_dtype=torch.float16,
-                    revision=videomodellen.revisie("h94/IP-Adapter"),
+                    revision=modelversie.revisie("h94/IP-Adapter"),
                 )
                 pipe = StableDiffusionXLPipeline.from_pretrained(
                     sdxl, torch_dtype=torch.float16, variant="fp16", image_encoder=encoder,
-                    revision=videomodellen.revisie(sdxl), **extra
+                    revision=modelversie.revisie(sdxl), **extra
                 )
                 gewicht = "ip-adapter-plus_sdxl_vit-h.safetensors"
                 # Drie keer dezelfde adapter: de eerste volgt een speler, de tweede een plek, de derde een voorwerp (eigen sterkte per adapter).
                 pipe.load_ip_adapter("h94/IP-Adapter", subfolder="sdxl_models", weight_name=[gewicht, gewicht, gewicht],
-                                     revision=videomodellen.revisie("h94/IP-Adapter"))
+                                     revision=modelversie.revisie("h94/IP-Adapter"))
                 _ip_beschikbaar = True
             except Exception:  # noqa: BLE001 - zonder adapter werkt SDXL gewoon, alleen zonder voorbeeldbeeld
                 traceback.print_exc()
                 _ip_beschikbaar = False
                 pipe = StableDiffusionXLPipeline.from_pretrained(
-                    sdxl, torch_dtype=torch.float16, variant="fp16", revision=videomodellen.revisie(sdxl), **extra
+                    sdxl, torch_dtype=torch.float16, variant="fp16", revision=modelversie.revisie(sdxl), **extra
                 )
             # De sampler die bij Juggernaut en RealVisXL hoort (DPM++ 2M SDE met Karras-sigma's).
             from diffusers import DPMSolverMultistepScheduler
@@ -407,7 +412,7 @@ def _laad_pijplijn(meld):
             )
             pipe.enable_model_cpu_offload()
         elif gevraagd in service_modellen.LADERS:
-            pipe = service_modellen.LADERS[gevraagd](meld, videomodellen.revisie)
+            pipe = service_modellen.LADERS[gevraagd](meld, modelversie.revisie)
         else:
             from diffusers import BitsAndBytesConfig as DiffusersBnb
             from diffusers import FluxPipeline, FluxTransformer2DModel
@@ -415,7 +420,7 @@ def _laad_pijplijn(meld):
             from transformers import T5EncoderModel
 
             repo = "black-forest-labs/FLUX.1-schnell"
-            vast = videomodellen.revisie(repo)  # de versie op schijf, zie videomodellen.revisie
+            vast = modelversie.revisie(repo)  # de versie op schijf, zie modelversie.revisie
             meld("Beeldmodel laden (FLUX.1-schnell)…")
             transformer = FluxTransformer2DModel.from_pretrained(
                 repo,
@@ -511,21 +516,6 @@ def _draai_beeld(taak: Taak) -> None:
             taak.stap = "Mislukt"
 
 
-def _geef_video_vrij() -> None:
-    """Eén model tegelijk in het geheugen: de GPU en het RAM zijn niet groot genoeg voor beide."""
-    global _video_pipe, _video_i2v, _video_model
-    if _video_pipe is not None:
-        import gc
-
-        import torch
-
-        _video_pipe = None
-        _video_i2v = None
-        _video_model = ""
-        gc.collect()
-        torch.cuda.empty_cache()
-
-
 _bewerk_pijplijnen: dict[str, Any] = {}  # beeld naar beeld en inpainting, delen de onderdelen van _pipe
 
 
@@ -541,37 +531,6 @@ def _geef_beeld_vrij() -> None:
         _pipe = None
         gc.collect()
         torch.cuda.empty_cache()
-
-
-def _laad_videopijplijn(meld, vanaf_beeld: bool, model: str = videomodellen.STANDAARD):
-    """
-    Het gekozen videomodel (zie videomodellen.py). Eén keer laden, daarna blijft het in het geheugen; tekst naar video en
-    beeld naar video delen dezelfde onderdelen (from_pipe), dus het model staat maar één keer in het geheugen.
-    Wordt een ander videomodel gevraagd, dan wordt het huidige eerst losgelaten: twee samen passen niet.
-    """
-    global _video_pipe, _video_i2v, _video_model
-    with _pipe_slot:
-        if _video_pipe is not None and _video_model != model:
-            _geef_video_vrij()
-        if _video_pipe is None:
-            import torch
-
-            vm = videomodellen.kies(model)
-            if not torch.cuda.is_available():
-                raise RuntimeError("Geen CUDA-GPU gevonden - installeer PyTorch met CUDA (zie requirements.txt).")
-
-            _geef_beeld_vrij()
-            _video_pipe = vm.laad(meld)
-            _video_model = model
-        return _laad_i2v() if vanaf_beeld else _video_pipe
-
-
-def _laad_i2v():
-    global _video_i2v
-    if _video_i2v is None:
-        _video_i2v = videomodellen.kies(_video_model).i2v(_video_pipe)
-        _video_i2v.set_progress_bar_config(disable=True)
-    return _video_i2v
 
 
 def _draai_bewerk(taak: Taak) -> None:
@@ -675,49 +634,6 @@ def _draai_bewerk(taak: Taak) -> None:
             taak.stap = "Mislukt"
 
 
-def _maak_voorproef(pipe, latents, taak: Taak, map_: Path) -> None:
-    """
-    Decodeert het middelste beeld uit de tussenstand van het maken en zet het als voorproefje klaar voor de app
-    (alleen voor videomodellen met `voorproef=True`, nu Wan).
-    Draait op de CPU in een eigen draadje, zodat de GPU doorwerkt; het videonetwerk zelf wordt hier niet gebruikt.
-    Mislukt het, dan blijft het voorproefje gewoon weg en gaat het maken gewoon door.
-    """
-    import torch
-    from PIL import Image
-
-    try:
-        with torch.no_grad():
-            vae = getattr(taak, "_vae_kopie", None)
-            if vae is None:
-                # Een eigen kopie van de VAE op de CPU (float32): de echte staat soms op de GPU en wordt door de offload-haken
-                # heen en weer gezet, en de GPU zit vol met het videonetwerk.
-                orig = pipe.vae
-                vae = type(orig).from_config(orig.config)
-                vae.load_state_dict({k: v.detach().cpu().float() for k, v in orig.state_dict().items()})
-                vae = vae.to(torch.float32).eval()
-                if hasattr(vae, "enable_tiling"):
-                    vae.enable_tiling()
-                taak._vae_kopie = vae
-            z = vae.config.z_dim
-            gemiddeld = torch.tensor(vae.config.latents_mean).view(1, z, 1, 1, 1)
-            spreiding = 1.0 / torch.tensor(vae.config.latents_std).view(1, z, 1, 1, 1)
-            lat = latents / spreiding + gemiddeld
-            t = lat.shape[2] // 2
-            # _decode en niet decode: decode vuurt de offload-haak af, die dan het videonetwerk van de GPU haalt midden in het maken.
-            uit = vae._decode(lat[:, :, t : t + 1].to(vae.dtype)).sample
-            beeld = uit[0, :, 0] if uit.dim() == 5 else uit[0]
-            beeld = ((beeld.float().clamp(-1, 1) + 1) / 2 * 255).byte().permute(1, 2, 0).numpy()
-        nr = taak.voorproef_nr + 1
-        pad = map_ / f"voorproef_{nr}.jpg"
-        Image.fromarray(beeld).save(pad, quality=85)
-        taak.voorproef = str(pad)
-        taak.voorproef_nr = nr
-        if nr > 2:
-            (map_ / f"voorproef_{nr - 2}.jpg").unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001 - een voorproefje is een extraatje
-        traceback.print_exc()
-
-
 def _draai_vergroot(taak: Taak) -> None:
     """Een bestaand beeld 2× vergroten met Real-ESRGAN. Klein netwerk (±70 MB): past naast een geladen beeldmodel."""
     with _wachtrij_slot:
@@ -734,7 +650,7 @@ def _draai_vergroot(taak: Taak) -> None:
                 taak.voortgang = f
                 taak.stap = f"Vergroten: {round(f * 100)}%"
 
-            beeld = vergroten.vergroot(Image.open(o.bron_beeld), videomodellen.revisie, voortgang=voortgang)
+            beeld = vergroten.vergroot(Image.open(o.bron_beeld), modelversie.revisie, voortgang=voortgang)
             # Het formaat van de uitkomst, voor de beeldinfo in de app.
             o.breedte, o.hoogte = beeld.width, beeld.height
 
@@ -754,93 +670,6 @@ def _draai_vergroot(taak: Taak) -> None:
             taak.stap = "Mislukt"
 
 
-def _draai_video(taak: Taak) -> None:
-    with _wachtrij_slot:
-        taak.status = "bezig"
-        try:
-            from PIL import Image
-
-            o = taak.opdracht
-            vanaf_beeld = bool(o.bron_beeld)
-            if vanaf_beeld and not Path(o.bron_beeld).is_file():
-                raise RuntimeError("Het bronbeeld is niet gevonden.")
-
-            # Beide videomodellen (Wan 2.2 TI2V-5B, gewoon en snel) kunnen zowel tekst als beeld naar video.
-            vm = videomodellen.kies(o.videomodel)
-            pipe = _laad_videopijplijn(lambda tekst: setattr(taak, "stap", tekst), vanaf_beeld, o.videomodel)
-
-            frames = vm.frames(o.frames)
-            if vanaf_beeld:
-                # Het formaat volgt de verhouding van het bronbeeld.
-                bron = Image.open(o.bron_beeld).convert("RGB")
-                schaal = (o.breedte * o.hoogte / (bron.width * bron.height)) ** 0.5
-                breedte = max(256, round(bron.width * schaal / vm.maat) * vm.maat)
-                hoogte = max(256, round(bron.height * schaal / vm.maat) * vm.maat)
-                bron = bron.resize((breedte, hoogte), Image.LANCZOS)
-            else:
-                bron = None
-                breedte = max(256, o.breedte // vm.maat * vm.maat)
-                hoogte = max(256, o.hoogte // vm.maat * vm.maat)
-            stappen = o.stappen or vm.stappen
-            seed = o.seed if o.seed is not None else random.randint(0, 2**31 - 1)
-            taak.seed = seed
-
-            map_ = UITVOER / taak.job_id
-            map_.mkdir(parents=True, exist_ok=True)
-            voorproef_draad: list[threading.Thread] = []
-
-            def stap_klaar(pipe_, i, _t, kwargs):
-                if taak.stop:
-                    pipe_._interrupt = True
-                taak.voortgang = (i + 1) / stappen
-                taak.stap = f"{'Animeren' if vanaf_beeld else 'Video maken'}: stap {i + 1} van {stappen}"
-                bezig = voorproef_draad and voorproef_draad[0].is_alive()
-                if i + 1 >= stappen:
-                    # Het eindbeeld wordt zo gedecodeerd, met dezelfde VAE: eerst het voorproefje afmaken.
-                    if bezig:
-                        voorproef_draad[0].join(timeout=180)
-                # Pas vanaf stap 8 (daarvoor is het alleen ruis); daarna zodra de vorige klaar is.
-                elif vm.voorproef and i + 1 >= 8 and not bezig and "latents" in kwargs:
-                    lat = kwargs["latents"].detach().float().cpu()
-                    voorproef_draad[:] = [
-                        threading.Thread(
-                            target=_maak_voorproef,
-                            args=(pipe, lat, taak, map_),
-                            daemon=True,
-                        )
-                    ]
-                    voorproef_draad[0].start()
-                return kwargs
-
-            taak.stap = "Animeren…" if vanaf_beeld else "Video maken…"
-            beelden = vm.roep_aan(
-                pipe, prompt=o.prompt, negatief=o.negatief, breedte=breedte, hoogte=hoogte, frames=frames,
-                stappen=stappen, seed=seed, bron=bron, stap_klaar=stap_klaar,
-            )
-            if taak.stop:
-                raise _Gestopt()
-
-            taak.stap = "Video opslaan…"
-            taak.voorproef = None
-            taak._vae_kopie = None
-            for oud in map_.glob("voorproef_*.jpg"):
-                oud.unlink(missing_ok=True)
-            pad = map_ / "video.mp4"
-            _schrijf_video(beelden, pad, vm.fps)
-            taak.bestand = str(pad)
-            taak.voortgang = 1.0
-            taak.stap = "Klaar"
-            taak.status = "klaar"
-            (map_ / "meta.json").write_text(json.dumps(taak.als_dict(), ensure_ascii=False), encoding="utf-8")
-        except _Gestopt:
-            _zet_gestopt(taak)
-        except Exception as fout:  # noqa: BLE001 - alles hoort als melding bij de client te komen
-            traceback.print_exc()
-            taak.status = "mislukt"
-            taak.foutmelding = str(fout)
-            taak.stap = "Mislukt"
-
-
 def _naar_uint8(beeld):
     """Eén videobeeld als numpy-array (hoogte, breedte, 3) in 0..255, of het nu PIL, 0..1-float of al uint8 is."""
     import numpy as np
@@ -851,9 +680,7 @@ def _naar_uint8(beeld):
     return arr[..., :3]
 
 
-# Kwaliteit bij het coderen (x264 CRF: lager = beter). Een scène wordt nog een keer gelezen en opnieuw gecodeerd in de
-# film, dus die bewaren we bijna verliesvrij; de film zelf en losse video's krijgen één keer een ruime kwaliteit.
-CRF_SCENE = 10
+# Kwaliteit bij het coderen van de samengevoegde film (x264 CRF: lager = beter).
 CRF_EIND = 17
 
 
@@ -864,15 +691,6 @@ def _video_schrijver(pad: Path, fps: int, crf: int):
         str(pad), fps=fps, codec="libx264", quality=None, macro_block_size=None, pixelformat="yuv420p",
         ffmpeg_params=["-crf", str(crf), "-preset", "slow"],
     )
-
-
-def _schrijf_video(beelden, pad: Path, fps: int, crf: int = CRF_EIND) -> None:
-    schrijver = _video_schrijver(pad, fps, crf)
-    try:
-        for beeld in beelden:
-            schrijver.append_data(_naar_uint8(beeld))
-    finally:
-        schrijver.close()
 
 
 def _beste_eindbeeld(beelden, kleur_van=None):
@@ -1167,16 +985,41 @@ def _draai_sleutelbeelden(taak: "Taak") -> None:
             taak.stap = "Mislukt"
 
 
+def _vingerafdruk(*delen) -> str:
+    """Een korte afdruk van alles waarmee een tussenstand gemaakt is; beelden tellen mee met hun inhoud."""
+    import hashlib
+
+    h = hashlib.sha1()
+    for deel in delen:
+        if hasattr(deel, "tobytes"):
+            h.update(deel.tobytes())
+        else:
+            h.update(repr(deel).encode("utf-8"))
+        h.update(b"|")
+    return h.hexdigest()[:16]
+
+
 def _draai_film(taak: Taak) -> None:
+    """
+    Een film met Wan 2.2 A14B via ComfyUI (de broker regelt de videokaart). Per scène twee fasen: fase 1 (de expert
+    voor hoge ruis) legt beweging en kader vast en geeft een voorvertoning plus de tussenstand; fase 2 (de expert voor
+    lage ruis) maakt precies die scène af. Met alleen_voorvertoning stopt het na fase 1 voor alle scènes; een volgende
+    opdracht maakt ze af vanaf de bewaarde tussenstand, zolang prompt, beelden, maat, duur, kwaliteit en seed gelijk zijn.
+    """
     with _wachtrij_slot:
         taak.status = "bezig"
         o = taak.opdracht
         scenes = o.scenes
         n = len(scenes)
+        werkplaats_zelf = False
         try:
             import imageio.v3 as iio
             import numpy as np
             from PIL import Image
+
+            if o.alleen_voorvertoning and o.modus == "doorlopend":
+                raise RuntimeError("Een voorvertoning van alle scènes kan alleen bij Sleutelbeelden: bij Doorlopend begint elke "
+                                   "scène op het laatste beeld van de vorige, afgemaakte scène.")
 
             map_ = UITVOER / taak.job_id
             scenemap = map_ / "scenes"
@@ -1209,16 +1052,10 @@ def _draai_film(taak: Taak) -> None:
                 if _bestaat_pad(scenes[i].sleutel):
                     sleutel[i] = Image.open(scenes[i].sleutel).convert("RGB")  # een eerder (goedgekeurd) beeld
             nodig = [i for i in gebruik if i not in sleutel]
-            # A14B via ComfyUI: het animeren gebeurt in ComfyUI (via de broker), niet hier; Wan 5B dient alleen voor
-            # de maatregels (veelvouden, stappenteller) en wordt niet geladen.
-            comfy = o.videomodel == comfy_via_broker.MODEL
-            werkplaats_zelf = False
-            vm = videomodellen.kies(videomodellen.STANDAARD if comfy else o.videomodel)
-            # Ruwe gewichten voor de voortgang, in "sleutelbeelden": een scène animeren kost er ongeveer 6 (met de
-            # snelle Wan 1), de teksten van alle scènes omzetten samen ongeveer 1 plus een kwart per scène.
-            per_scene = 6 if comfy or vm.stappen >= 10 else 1
-            tekst_eenheden = (1 + 0.25 * len(te_doen)) if te_doen and not comfy else 0
-            eenheden_totaal = len(nodig) + tekst_eenheden + per_scene * len(te_doen)
+
+            # Ruwe gewichten voor de voortgang: een sleutelbeeld 1, elke fase van een scène 3.
+            fasen = 1 if o.alleen_voorvertoning else 2
+            eenheden_totaal = len(nodig) + 3 * fasen * len(te_doen)
             klaar_eenheden = 0.0
 
             def zet_voortgang(extra: float = 0.0) -> None:
@@ -1235,49 +1072,17 @@ def _draai_film(taak: Taak) -> None:
             taak.fase = "sleutelbeelden" if nodig else "model"
             sleutel.update(_maak_sleutelbeelden(taak, nodig, scenemap, basis_seed, na_beeld))
 
-            maat = 16 if comfy else vm.maat
-            breedte = max(256, o.breedte // maat * maat)
-            hoogte = max(256, o.hoogte // maat * maat)
+            breedte = max(256, o.breedte // 16 * 16)
+            hoogte = max(256, o.hoogte // 16 * 16)
             stijl = o.stijl.strip()
-            stappen = vm.stappen
 
-            def aanroep(i: int, bron) -> dict:
-                """
-                De argumenten voor het animeren van scène i: dezelfde bij het vooraf omzetten van de tekst en bij het animeren.
-                Negatief = die van het videomodel (tegen schokkerige, wazige of stilstaande beweging). o.negatief hoort bij de
-                beeldstijl ("geen tekening" e.d.) en is alleen voor de sleutelbeelden; die zou Wans eigen negatief vervangen.
-                """
-                return dict(
-                    prompt=_animatieprompt(scenes[i], stijl), negatief=None,
-                    breedte=breedte, hoogte=hoogte, frames=vm.frames(scenes[i].seconden * vm.fps + 1),
-                    stappen=stappen, seed=basis_seed + i, bron=bron,
-                )
-
-            if te_doen and comfy:
+            if te_doen:
                 # Eerst het eigen beeldmodel (de sleutelbeelden) loslaten: de broker kan de service tijdens een
                 # opdracht niet ontladen. Dan ComfyUI geladen houden voor de hele film (werkplaats van de broker).
                 taak.fase = "model"
                 _ontlaad_alles()
                 werkplaats_zelf = comfy_via_broker.open_werkplaats(lambda t: setattr(taak, "stap", t))
-                taak.fase = "scenes"
-            elif te_doen:
-                taak.fase = "model"
-                taak.stap = "Videomodel laden… (de eerste keer duurt dit langer)"
-                pipe = _laad_videopijplijn(lambda t: setattr(taak, "stap", t), True, o.videomodel)
-
-                # De teksten van alle scènes in één keer omzetten: de tekstencoder (±11 GB) wordt dan één keer geladen
-                # in plaats van per scène. Het startbeeld is nog niet nodig, een grijs vlak van de goede maat volstaat.
-                vulbeeld = Image.new("RGB", (breedte, hoogte), (127, 127, 127))
-
-                def tekst_meld(k: int, totaal: int) -> None:
-                    controleer_stop()
-                    taak.stap = f"Teksten van de scènes voorbereiden: {k + 1} van {totaal}"
-                    zet_voortgang(tekst_eenheden * k / max(1, totaal))
-
-                videomodellen.bereid_tekst_voor(vm, pipe, [aanroep(i, vulbeeld) for i in te_doen], tekst_meld)
-                klaar_eenheden += tekst_eenheden
-                zet_voortgang()
-                taak.fase = "scenes"
+            taak.fase = "scenes"
 
             vorige_laatste: Image.Image | None = None
             for i, sc in enumerate(scenes):
@@ -1302,64 +1107,88 @@ def _draai_film(taak: Taak) -> None:
                     sc.sleutel = str(start_pad)
 
                 start = start.convert("RGB").resize((breedte, hoogte), Image.LANCZOS)
-                sc.seed = basis_seed + i
+                # Een bewaarde seed blijft (zo past een tussenstand er nog bij); "opnieuw" in de app wist hem.
+                if sc.seed is None:
+                    sc.seed = basis_seed + i
                 teller = f"Scène {i + 1} van {n}"
-                taak.stap = f"{teller}: beeld voorbereiden"
+                bron_pad = scenemap / f"bron_{i}.png"
+                start.save(bron_pad)
+                eind = None
+                eind_pad = None
+                if o.modus == "sleutelbeelden" and o.naar_volgend and i + 1 < n:
+                    eind = sleutel.get(i + 1) or _startbeeld(scenes[i + 1])
+                    if eind is not None:
+                        eind = eind.convert("RGB").resize((breedte, hoogte), Image.LANCZOS)
+                        eind_pad = scenemap / f"eind_{i}.png"
+                        eind.save(eind_pad)
 
-                def stap_klaar(pipe_, st, _t, kwargs, teller=teller, sc_=sc):
-                    if taak.stop:
-                        pipe_._interrupt = True
-                    taak.stap = f"{teller}: animeren, stap {st + 1} van {stappen}"
-                    sc_.voortgang = (st + 1) / stappen
-                    zet_voortgang(per_scene * (st + 1) / stappen)
-                    return kwargs
+                prompt = _animatieprompt(sc, stijl)
+                afdruk = _vingerafdruk(prompt, breedte, hoogte, sc.seconden, o.kwaliteit, sc.seed, np.asarray(start),
+                                       np.asarray(eind) if eind is not None else None)
+                invoer = dict(bronbeeld=str(bron_pad), prompt=prompt, seconden=sc.seconden, breedte=breedte, hoogte=hoogte,
+                              seed=sc.seed, kwaliteit=o.kwaliteit, eindbeeld=str(eind_pad) if eind_pad else None)
 
-                pad = scenemap / f"scene_{i}.mp4"
-                if comfy:
-                    bron_pad = scenemap / f"bron_{i}.png"
-                    start.save(bron_pad)
-                    eind_pad = None
-                    if o.modus == "sleutelbeelden" and o.naar_volgend and i + 1 < n:
-                        eind = sleutel.get(i + 1) or _startbeeld(scenes[i + 1])
-                        if eind is not None:
-                            eind_pad = scenemap / f"eind_{i}.png"
-                            eind.convert("RGB").resize((breedte, hoogte), Image.LANCZOS).save(eind_pad)
+                def comfy_meld(wat: str, basis: float, stand: str, voortgang: float, teller=teller, sc_=sc) -> None:
+                    taak.stap = f"{teller}: {wat}" + (f" - {stand}" if stand else "")
+                    sc_.voortgang = (basis + voortgang) / fasen
+                    zet_voortgang(3 * (basis + voortgang))
 
-                    def comfy_meld(stand: str, voortgang: float, teller=teller, sc_=sc) -> None:
-                        taak.stap = f"{teller}: {stand or 'ComfyUI'}"
-                        sc_.voortgang = voortgang
-                        zet_voortgang(per_scene * voortgang)
+                def gestopt() -> bool:
+                    return taak.stop
 
+                bruikbaar = _bestaat_pad(sc.tussenstand) and _bestaat_pad(sc.voorvertoning) and sc.vingerafdruk == afdruk
+                if not bruikbaar:
                     try:
-                        mp4 = comfy_via_broker.animeer(
-                            str(bron_pad), _animatieprompt(sc, stijl), sc.seconden, breedte, hoogte, basis_seed + i,
-                            f"Film: {teller}", comfy_meld, lambda: taak.stop, o.tussenbeelden,
-                            str(eind_pad) if eind_pad else None)
+                        mp4, latent = comfy_via_broker.voorvertoning(
+                            invoer, f"Film: {teller} (voorvertoning)",
+                            lambda stand, v: comfy_meld("voorvertoning", 0, stand, v), gestopt)
                     except RuntimeError:
                         controleer_stop()
                         raise
                     controleer_stop()
-                    shutil.copyfile(mp4, pad)
-                    beelden = iio.imread(pad)
-                else:
-                    beelden = vm.roep_aan(pipe, **aanroep(i, start), stap_klaar=stap_klaar)
-                    controleer_stop()
+                    merk = int(time.time() * 1000)
+                    sc.voorvertoning = str(scenemap / f"voorvertoning_{i}_{merk}.mp4")
+                    sc.tussenstand = str(scenemap / f"tussenstand_{i}_{merk}.latent")
+                    shutil.copyfile(mp4, sc.voorvertoning)
+                    shutil.copyfile(latent, sc.tussenstand)
+                    sc.vingerafdruk = afdruk
+                klaar_eenheden += 3
+                zet_voortgang()
 
-                    taak.stap = f"{teller}: opslaan"
-                    _schrijf_video(beelden, pad, vm.fps, CRF_SCENE)
+                if o.alleen_voorvertoning:
+                    sc.status = "voorvertoning"
+                    sc.voortgang = 1.0
+                    continue
+
+                try:
+                    mp4 = comfy_via_broker.maak_af(
+                        invoer, sc.tussenstand, o.tussenbeelden, f"Film: {teller}",
+                        lambda stand, v: comfy_meld("afmaken", 1, stand, v), gestopt)
+                except RuntimeError:
+                    controleer_stop()
+                    raise
+                controleer_stop()
+                pad = scenemap / f"scene_{i}.mp4"
+                shutil.copyfile(mp4, pad)
                 sc.bestand = str(pad)
                 sc.status = "klaar"
                 sc.voortgang = 1.0
                 if o.modus == "doorlopend":
-                    vorige_laatste = _beste_eindbeeld(beelden, start)
-                klaar_eenheden += per_scene
+                    vorige_laatste = _beste_eindbeeld(iio.imread(pad)[-6:], start)
+                klaar_eenheden += 3
                 zet_voortgang()
 
-            # Samenvoegen, met een zachte overgang waar dat gevraagd is.
+            if o.alleen_voorvertoning:
+                taak.voortgang = 1.0
+                taak.fase = "voorvertoning"
+                taak.stap = "Voorvertoning klaar"
+                taak.status = "klaar"
+                return
+
+            # Samenvoegen, met een zachte overgang waar dat gevraagd is (een halve seconde).
             taak.fase = "samenvoegen"
             taak.stap = "Film samenvoegen…"
-            # Een zachte overgang duurt een halve seconde (12 beelden bij 24 per seconde, zoals altijd).
-            fps_film = comfy_via_broker.FPS * o.tussenbeelden if comfy else 24
+            fps_film = comfy_via_broker.FPS * o.tussenbeelden
             overlap = round(fps_film / 2) if o.overgang == "zacht" else 0
             uit = map_ / "film.mp4"
             schrijver = _video_schrijver(uit, fps_film, CRF_EIND)
@@ -1397,7 +1226,7 @@ def _draai_film(taak: Taak) -> None:
             (map_ / "meta.json").write_text(json.dumps(taak.als_dict(), ensure_ascii=False), encoding="utf-8")
         except _Gestopt:
             taak.status = "mislukt"
-            taak.foutmelding = "Gestopt. De al gemaakte scènes blijven bewaard."
+            taak.foutmelding = "Gestopt. De al gemaakte scènes en voorvertoningen blijven bewaard."
             taak.stap = "Gestopt"
             for sc in scenes:
                 if sc.status == "bezig":
@@ -1412,7 +1241,7 @@ def _draai_film(taak: Taak) -> None:
                     sc.status = "mislukt"
         finally:
             # Opende deze film de werkplaats, dan ook weer sluiten (ComfyUI stopt, de kaart is vrij).
-            if locals().get("werkplaats_zelf"):
+            if werkplaats_zelf:
                 comfy_via_broker.sluit_werkplaats()
 
 
@@ -1429,8 +1258,6 @@ def _draai(taak: Taak) -> None:
             _draai_sleutelbeelden(taak)
         elif taak.opdracht.soort == "film":
             _draai_film(taak)
-        elif taak.opdracht.soort == "video":
-            _draai_video(taak)
         elif taak.opdracht.soort == "beeld" and taak.opdracht.bron_beeld and taak.opdracht.vergroot:
             _draai_vergroot(taak)
         elif taak.opdracht.soort == "beeld" and taak.opdracht.bron_beeld:
@@ -1444,12 +1271,11 @@ def _draai(taak: Taak) -> None:
 
 def _ontlaad_alles() -> bool:
     """Laat het beeldmodel en het videomodel los en geeft GPU en RAM terug. True als er iets geladen was."""
-    if _pipe is None and _video_pipe is None and vergroten._net is None:
+    if _pipe is None and vergroten._net is None:
         return False
 
     import gc
 
-    _geef_video_vrij()
     _geef_beeld_vrij()
     vergroten._net = None
     gc.collect()
@@ -1499,7 +1325,14 @@ def _hier(pad: str | None, job_id: str) -> str | None:
 
 
 def _lees_bestaande() -> None:
+    """
+    Leest de meta.json's in de uitvoer die de service nog niet kent: bij het opstarten alles, daarna (bij elke lijst)
+    alleen nieuwe mappen. Die zet de Brug er zelf neer voor video's die via de broker uit ComfyUI komen; zonder dit
+    stonden ze pas na een herstart van de service in "Eerder gemaakt".
+    """
     for meta in UITVOER.glob("*/meta.json"):
+        if meta.parent.name in TAKEN:
+            continue
         try:
             d = json.loads(meta.read_text(encoding="utf-8"))
             taak = Taak(
@@ -1511,7 +1344,7 @@ def _lees_bestaande() -> None:
                     soort=d.get("soort", "beeld"),
                     bron_beeld=d.get("bron_beeld"),
                     frames=d.get("frames", 97),
-                    videomodel=d.get("videomodel", videomodellen.STANDAARD),
+                    kwaliteit=d.get("kwaliteit", "snel"),
                     beeldmodel=d.get("beeldmodel", ""),
                     scenes=[Scene(**sc) for sc in d.get("scenes", [])],
                     modus=d.get("modus", "sleutelbeelden"),
@@ -1548,8 +1381,6 @@ def health() -> dict[str, Any]:
         "uitvoer": str(UITVOER),
         "model": MODEL_KEUZE,
         "model_geladen": _pipe is not None,
-        "video_model_geladen": _video_pipe is not None,
-        "video_model": _video_model,
         "beeld_model": _pipe_model,
         "ontlaad_na": ONTLAAD_NA,
         "cuda": cuda,
@@ -1578,11 +1409,9 @@ def start(opdracht: Opdracht) -> dict[str, str]:
             raise HTTPException(400, "Elke scène die nog gemaakt moet worden heeft een beeldomschrijving nodig.")
         opdracht.prompt = opdracht.prompt or (opdracht.scenes[0].titel or opdracht.scenes[0].gebeurt or "Film")
     elif opdracht.soort == "video":
-        # Met bron_beeld: dat beeld laten bewegen. Zonder: een video maken uit alleen de tekst.
-        if not opdracht.prompt.strip():
-            if not opdracht.bron_beeld:
-                raise HTTPException(400, "Lege prompt.")
-            opdracht.prompt = "The scene comes to life with subtle, natural motion and a slow, steady camera."
+        # Wan 2.2 5B is eruit; anders zou zo'n opdracht hieronder stilletjes als beeld gemaakt worden.
+        raise HTTPException(400, "Video's maakt de beeldservice niet meer zelf: die komen van Wan 2.2 A14B via ComfyUI "
+                                 "(Brug > ImageFunn > Beeld naar video of Tekst naar video).")
     elif not opdracht.prompt.strip():
         raise HTTPException(400, "Lege prompt.")
     job_id = uuid.uuid4().hex[:12]
@@ -1644,5 +1473,6 @@ def status(job_id: str) -> dict[str, Any]:
 
 @app.get("/jobs")
 def lijst(soort: str | None = None) -> list[dict[str, Any]]:
+    _lees_bestaande()
     klaar = [t for t in TAKEN.values() if t.status == "klaar" and (soort is None or t.opdracht.soort == soort)]
     return [t.als_dict() for t in sorted(klaar, key=lambda t: t.gemaakt_op, reverse=True)]

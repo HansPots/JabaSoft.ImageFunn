@@ -1,6 +1,6 @@
-"""Proef: Wan 2.2 I2V A14B (GGUF Q4_K_M, beide experts) + de 4-stappen-LoRA (Lightning, Seko V1), plus de VAE en
-configuratie van het officiële Diffusers-model. De tekst-encoder (UMT5-XXL) komt van Wan 2.2 TI2V-5B, die er al is.
-Samen ±22 GB, in de gewone Hugging Face-cache (HF_HOME)."""
+"""Haalt Wan 2.2 I2V A14B op voor ComfyUI (GGUF Q4_K_M, beide experts) en de 4-stappen-LoRA (Lightning, Seko V1), plus
+configuratie en VAE van het officiële Diffusers-model, in de gewone Hugging Face-cache (HF_HOME). ComfyUI vindt de
+experts en de LoRA daar via extra_model_paths.yaml (jabasoft_a14b)."""
 
 from huggingface_hub import hf_hub_download, snapshot_download
 

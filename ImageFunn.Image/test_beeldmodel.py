@@ -11,7 +11,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import torch
 
 import service_modellen as sm
-import videomodellen
+import modelversie
 
 model = sys.argv[1]
 uit = Path(sys.argv[2] if len(sys.argv) > 2 else ".")
@@ -19,7 +19,7 @@ uit.mkdir(parents=True, exist_ok=True)
 inst = sm.INSTELLINGEN[model]
 
 t = time.time()
-pipe = sm.LADERS[model](print, videomodellen.revisie)
+pipe = sm.LADERS[model](print, modelversie.revisie)
 pipe.set_progress_bar_config(disable=True)
 print(f"geladen in {time.time() - t:.0f} s")
 

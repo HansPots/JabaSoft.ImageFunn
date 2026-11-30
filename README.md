@@ -11,8 +11,10 @@ als AI Studio en Tab Studio. Twee kanten:
   wordt gevonden in de modelmap van LM Studio en de eerste keer omgezet (±1 minuut, daarna 5 GB gecachet in
   `ImageFunn.Image/modellen`). Verder `flux` (FLUX.1-schnell).
 - **Video en film** - een beeld laten bewegen, een video uit tekst, of een hele film uit scènes. Videomodel
-  **Wan 2.2 (5B)**: `wan` (30 stappen, beste kwaliteit) of `wan_snel` (de gedistilleerde FastWan van
-  FastVideo, 3 stappen; alleen de transformer, ±10 GB, wordt de eerste keer gedownload).
+  **Wan 2.2 A14B** in ComfyUI, met de broker als regelaar van de videokaart (`comfy_via_broker.py`). Per video of
+  scène twee fasen: fase 1 (expert voor hoge ruis) geeft een voorvertoning met dezelfde beweging en hetzelfde kader,
+  fase 2 (expert voor lage ruis) maakt precies die video af vanaf de bewaarde tussenstand. Kwaliteit `snel`
+  (4-stappen-LoRA, 2+2) of `goed` (hoge ruis zonder LoRA met guidance, 3+3). Het eerdere Wan 2.2 5B is eruit.
 
 ## Starten
 
