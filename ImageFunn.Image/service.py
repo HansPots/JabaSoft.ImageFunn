@@ -14,7 +14,7 @@ meta.json); de paden komen terug in de JSON, want client en service draaien
 op dezelfde machine. Bij het opstarten worden de meta.json's teruggelezen,
 zodat de galerij een herstart van de service overleeft.
 
-Standaard RealVisXL; IMAGEFUNN_MODEL kiest een andere standaard ("juggernaut", "flux", "zimage" of "fluxdev"). Een opdracht kan
+Standaard RealVisXL; IMAGEFUNN_MODEL kiest een andere standaard ("juggernaut", "pony", "flux", "zimage" of "fluxdev"). Een opdracht kan
 zelf een beeldmodel vragen (Opdracht.beeldmodel), ook FLUX.1-schnell: dan wisselt de service van model.
 
 Starten (handmatig - ImageFunn.App doet dit zelf bij het opstarten):
@@ -35,6 +35,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+
+# Downloaden is geblokkeerd: de service laadt alleen modellen die al op schijf staan. Zonder dit haalde een opdracht
+# voor een ontbrekend model (zoals Pony, 6,5 GB) dat stilzwijgend binnen. Modellen haal je expres binnen met de
+# download_*.py-scripts (die draaien los van de service). IMAGEFUNN_DOWNLOADEN=1 zet het blokkeren uit.
+# Moet vóór de eerste huggingface_hub-import staan: die leest de instelling bij het importeren.
+if os.environ.get("IMAGEFUNN_DOWNLOADEN") != "1":
+    os.environ["HF_HUB_OFFLINE"] = "1"
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, field_validator
@@ -57,10 +64,10 @@ app = FastAPI(title="ImageFunn Image Service")
 UITVOER = Path(os.environ.get("IMAGEFUNN_UITVOER") or (Path(__file__).parent / "uitvoer"))
 UITVOER.mkdir(parents=True, exist_ok=True)
 
-# "realvis" (standaard): RealVisXL V5.0, een fotorealistische SDXL-variant. "juggernaut": JuggernautXL Ragnarok, ook fotorealistisch.
+# "realvis" (standaard): RealVisXL V5.0, een fotorealistische SDXL-variant. "juggernaut": JuggernautXL Ragnarok, ook fotorealistisch. "pony": Pony Diffusion V6 XL, voor anime, cartoon en strip.
 # "flux": FLUX.1-schnell (vraagt een Hugging Face-login). "zimage": Z-Image Turbo en "fluxdev": FLUX.1-dev, allebei als
 # GGUF (zie service_modellen.py).
-BEELDMODELLEN = ("realvis", "juggernaut", "flux", "zimage", "fluxdev")
+BEELDMODELLEN = ("realvis", "juggernaut", "pony", "flux", "zimage", "fluxdev")
 
 
 def _beeldmodel(naam: str) -> str:
@@ -74,12 +81,35 @@ MODEL_KEUZE = _beeldmodel(os.environ.get("IMAGEFUNN_MODEL", "realvis"))
 # Juggernaut en RealVisXL zijn SDXL-modellen: dezelfde pijplijn, IP-Adapters en afmetingen, alleen met een ander
 # beeldnetwerk (UNet). FLUX is een eigen pijplijn: snel (4 stappen), maar zonder IP-Adapter en zonder bijsturen.
 # Welk model er draait kan per opdracht wisselen (Opdracht.beeldmodel); MODEL_KEUZE is alleen de standaard.
-SDXL_MODELLEN = ("juggernaut", "realvis")
+SDXL_MODELLEN = ("juggernaut", "realvis", "pony")
+
+# "pony": Pony Diffusion V6 XL, een SDXL-model voor getekende stijlen (anime, cartoon, strip). Het is een compleet
+# checkpoint (eigen tekstencoders en VAE) en staat vast op één versie in de Hugging Face-map.
+PONY_REPO = "LyliaEngine/Pony_Diffusion_V6_XL"
+PONY_BESTAND = "ponyDiffusionV6XL_v6StartWithThisOne.safetensors"
+# Zonder deze kwaliteitstags voor in de prompt tekent Pony veel slechter; in het negatief houden ze de zwakke beelden weg.
+PONY_SCORE = "score_9, score_8_up, score_7_up"
+PONY_SCORE_NEGATIEF = "score_6, score_5, score_4"
+
+
+def _pony_invoer(model: str, prompt: str, negatief: str | None) -> tuple[str, str | None]:
+    """
+    Voor Pony: de score-tags voor de prompt en in het negatief (tenzij ze er al staan). Voor elk ander model blijft alles
+    zoals het was. Geeft (prompt, negatief). Geen clip_skip meesturen: SDXL gebruikt in diffusers al de voorlaatste
+    tekstlaag (wat "clip skip 2" in andere programma's is); clip_skip=2 gaat nog een laag verder en geeft een lege vlakte.
+    """
+    if model != "pony":
+        return prompt, negatief
+    if "score_9" not in prompt.lower():
+        prompt = f"{PONY_SCORE}, {prompt}"
+    if "score_6" not in (negatief or "").lower():
+        negatief = f"{PONY_SCORE_NEGATIEF}, {negatief}" if negatief else PONY_SCORE_NEGATIEF
+    return prompt, negatief
 
 
 def _guidance(model: str) -> float:
-    """Guidance: Juggernaut en RealVisXL werken het best rond 5."""
-    return 5.0
+    """Guidance: Juggernaut en RealVisXL werken het best rond 5, Pony rond 7."""
+    return 7.0 if model == "pony" else 5.0
 
 
 def _model_args(model: str) -> tuple[int, int, dict[str, Any]]:
@@ -167,7 +197,7 @@ class Opdracht(BaseModel):
     # In de modus "sleutelbeelden": elke scène loopt van zijn eigen sleutelbeeld naar dat van de volgende scène (begin-
     # en eindbeeld), zodat de scènes op elkaar aansluiten. De laatste scène heeft geen eindbeeld.
     naar_volgend: bool = True
-    # Welk beeldmodel: "juggernaut", "realvis", "flux", "zimage" of "fluxdev"; leeg = de standaard van de service.
+    # Welk beeldmodel: "juggernaut", "realvis", "pony", "flux", "zimage" of "fluxdev"; leeg = de standaard van de service.
     # Bijsturen kan niet met FLUX.1-schnell (valt terug op RealVisXL); de cast-gelijkenis (IP-Adapter) werkt alleen met SDXL.
     beeldmodel: str = ""
     # Alleen bij soort "film":
@@ -213,6 +243,9 @@ class Taak:
         self.stop = False
         # Bij een film: sleutelbeelden | model | scenes | samenvoegen | klaar
         self.fase = ""
+        # True zodra een film zijn eigen beeldmodel losgelaten heeft en via ComfyUI verdergaat: de broker geeft dan de
+        # beurt op de videokaart terug (zie Jabasoft.Broker BeeldBeurten).
+        self.kaart_vrij = False
         # Voorproefje tijdens het maken van een video: het middelste beeld zoals het er op dit moment uitziet.
         self.voorproef: str | None = None
         self.voorproef_nr = 0
@@ -242,6 +275,7 @@ class Taak:
             "stijl": self.opdracht.stijl,
             "cast": [c.model_dump() for c in self.opdracht.cast],
             "fase": self.fase,
+            "kaart_vrij": self.kaart_vrij,
             "voorproef": self.voorproef,
             "voorproef_nr": self.voorproef_nr,
             "foutmelding": self.foutmelding,
@@ -379,8 +413,22 @@ def _laad_pijplijn(meld):
                     extra["unet"] = unet
                 else:
                     meld("Juggernaut niet beschikbaar - RealVisXL wordt gebruikt…")
+            elif gevraagd == "pony":
+                meld("Beeldmodel laden (Pony Diffusion V6 XL)…")
             else:
                 meld("Beeldmodel laden (RealVisXL)…")
+
+            def bouw(**kw):
+                """De SDXL-pijplijn: Pony is één los checkpoint (met eigen tekstencoders en VAE), de rest komt uit RealVisXL."""
+                if gevraagd == "pony":
+                    from huggingface_hub import hf_hub_download
+
+                    pad = hf_hub_download(PONY_REPO, PONY_BESTAND, revision=modelversie.revisie(PONY_REPO))
+                    return StableDiffusionXLPipeline.from_single_file(pad, config=sdxl, torch_dtype=torch.float16, **kw)
+                return StableDiffusionXLPipeline.from_pretrained(
+                    sdxl, torch_dtype=torch.float16, variant="fp16", revision=modelversie.revisie(sdxl), **kw
+                )
+
             try:
                 # Met IP-Adapter: een voorbeeldbeeld waar nieuwe beelden op lijken (dezelfde robot in elke scène).
                 from transformers import CLIPVisionModelWithProjection
@@ -389,10 +437,7 @@ def _laad_pijplijn(meld):
                     "h94/IP-Adapter", subfolder="models/image_encoder", torch_dtype=torch.float16,
                     revision=modelversie.revisie("h94/IP-Adapter"),
                 )
-                pipe = StableDiffusionXLPipeline.from_pretrained(
-                    sdxl, torch_dtype=torch.float16, variant="fp16", image_encoder=encoder,
-                    revision=modelversie.revisie(sdxl), **extra
-                )
+                pipe = bouw(image_encoder=encoder, **extra)
                 gewicht = "ip-adapter-plus_sdxl_vit-h.safetensors"
                 # Drie keer dezelfde adapter: de eerste volgt een speler, de tweede een plek, de derde een voorwerp (eigen sterkte per adapter).
                 pipe.load_ip_adapter("h94/IP-Adapter", subfolder="sdxl_models", weight_name=[gewicht, gewicht, gewicht],
@@ -401,10 +446,8 @@ def _laad_pijplijn(meld):
             except Exception:  # noqa: BLE001 - zonder adapter werkt SDXL gewoon, alleen zonder voorbeeldbeeld
                 traceback.print_exc()
                 _ip_beschikbaar = False
-                pipe = StableDiffusionXLPipeline.from_pretrained(
-                    sdxl, torch_dtype=torch.float16, variant="fp16", revision=modelversie.revisie(sdxl), **extra
-                )
-            # De sampler die bij Juggernaut en RealVisXL hoort (DPM++ 2M SDE met Karras-sigma's).
+                pipe = bouw(**extra)
+            # De sampler die bij Juggernaut, RealVisXL en Pony hoort (DPM++ 2M SDE met Karras-sigma's).
             from diffusers import DPMSolverMultistepScheduler
 
             pipe.scheduler = DPMSolverMultistepScheduler.from_config(
@@ -490,7 +533,8 @@ def _draai_beeld(taak: Taak) -> None:
             if flux:
                 args.update(extra)
             else:
-                args.update(guidance_scale=_guidance(_pipe_model), negative_prompt=o.negatief or None)
+                prompt, negatief = _pony_invoer(_pipe_model, o.prompt, o.negatief or None)
+                args.update(prompt=prompt, guidance_scale=_guidance(_pipe_model), negative_prompt=negatief)
                 args.update(_ip_args(pipe))
 
             taak.stap = "Genereren…"
@@ -512,7 +556,7 @@ def _draai_beeld(taak: Taak) -> None:
         except Exception as fout:  # noqa: BLE001 - alles hoort als melding bij de client te komen
             traceback.print_exc()
             taak.status = "mislukt"
-            taak.foutmelding = str(fout)
+            taak.foutmelding = modelversie.foutmelding(fout)
             taak.stap = "Mislukt"
 
 
@@ -601,7 +645,8 @@ def _draai_bewerk(taak: Taak) -> None:
                 callback_on_step_end=stap_klaar,
             )
             if sdxl:
-                args.update(negative_prompt=o.negatief or None, guidance_scale=_guidance(_pipe_model))
+                prompt, negatief = _pony_invoer(_pipe_model, o.prompt, o.negatief or None)
+                args.update(prompt=prompt, negative_prompt=negatief, guidance_scale=_guidance(_pipe_model))
                 args.update(_ip_args(pijplijn))
             else:
                 args.update(extra, width=breedte, height=hoogte)
@@ -630,7 +675,7 @@ def _draai_bewerk(taak: Taak) -> None:
         except Exception as fout:  # noqa: BLE001 - alles hoort als melding bij de client te komen
             traceback.print_exc()
             taak.status = "mislukt"
-            taak.foutmelding = str(fout)
+            taak.foutmelding = modelversie.foutmelding(fout)
             taak.stap = "Mislukt"
 
 
@@ -666,7 +711,7 @@ def _draai_vergroot(taak: Taak) -> None:
         except Exception as fout:  # noqa: BLE001 - alles hoort als melding bij de client te komen
             traceback.print_exc()
             taak.status = "mislukt"
-            taak.foutmelding = str(fout)
+            taak.foutmelding = modelversie.foutmelding(fout)
             taak.stap = "Mislukt"
 
 
@@ -823,7 +868,8 @@ def _render_sleutelbeeld(
     if flux:
         args.update(extra)
     else:
-        args.update(guidance_scale=_guidance(_pipe_model), negative_prompt=negatief or "blurry, low quality, deformed, text, watermark")
+        prompt, negatief = _pony_invoer(_pipe_model, prompt, negatief or "blurry, low quality, deformed, text, watermark")
+        args.update(prompt=prompt, guidance_scale=_guidance(_pipe_model), negative_prompt=negatief)
         args.update(_ip_args(pipe, speler, plek, speler_sterkte, plek_sterkte, voorwerp, voorwerp_sterkte))
     return pipe(**args).images[0]
 
@@ -945,7 +991,7 @@ def _draai_cast(taak: "Taak") -> None:
         except Exception as fout:  # noqa: BLE001 - alles hoort als melding bij de client te komen
             traceback.print_exc()
             taak.status = "mislukt"
-            taak.foutmelding = str(fout)
+            taak.foutmelding = modelversie.foutmelding(fout)
             taak.stap = "Mislukt"
 
 
@@ -981,7 +1027,7 @@ def _draai_sleutelbeelden(taak: "Taak") -> None:
         except Exception as fout:  # noqa: BLE001 - alles hoort als melding bij de client te komen
             traceback.print_exc()
             taak.status = "mislukt"
-            taak.foutmelding = str(fout)
+            taak.foutmelding = modelversie.foutmelding(fout)
             taak.stap = "Mislukt"
 
 
@@ -1081,6 +1127,7 @@ def _draai_film(taak: Taak) -> None:
                 # opdracht niet ontladen. Dan ComfyUI geladen houden voor de hele film (werkplaats van de broker).
                 taak.fase = "model"
                 _ontlaad_alles()
+                taak.kaart_vrij = True  # nu pas: de broker mag de kaart aan ComfyUI geven
                 werkplaats_zelf = comfy_via_broker.open_werkplaats(lambda t: setattr(taak, "stap", t))
             taak.fase = "scenes"
 
@@ -1234,7 +1281,7 @@ def _draai_film(taak: Taak) -> None:
         except Exception as fout:  # noqa: BLE001 - alles hoort als melding bij de client te komen
             traceback.print_exc()
             taak.status = "mislukt"
-            taak.foutmelding = str(fout)
+            taak.foutmelding = modelversie.foutmelding(fout)
             taak.stap = "Mislukt"
             for sc in scenes:
                 if sc.status == "bezig":

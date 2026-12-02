@@ -4,7 +4,8 @@ samenvoegen); alleen het animeren van een scène gaat via de broker naar ComfyUI
 
 Zolang een film loopt, houdt de werkplaats van de broker ComfyUI geladen: anders zou ComfyUI per scène opnieuw
 starten en de modellen laden (±1 minuut per scène). Opende de film de werkplaats zelf, dan sluit hij hem na afloop;
-stond hij al open (de gebruiker werkte erin), dan blijft hij open.
+stond hij al open (de gebruiker werkte erin) of vroeg de gebruiker er intussen om, dan blijft hij open. Wordt hij
+op dat moment al geopend, dan wacht de film daarop.
 """
 
 from __future__ import annotations
@@ -54,8 +55,9 @@ def open_werkplaats(meld: Callable[[str], None]) -> bool:
 
 
 def sluit_werkplaats() -> None:
+    """Sluit de werkplaats die de film opende. Vroeg intussen ook de gebruiker erom, dan houdt de broker hem open."""
     try:
-        _vraag("/api/comfy/werkplaats/sluiten", {})
+        _vraag("/api/comfy/werkplaats/sluiten?alleenEigen=true", {})
     except RuntimeError:
         pass  # de broker is weg: dan is ComfyUI ook al gestopt
 
