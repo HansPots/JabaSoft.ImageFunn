@@ -14,7 +14,7 @@ meta.json); de paden komen terug in de JSON, want client en service draaien
 op dezelfde machine. Bij het opstarten worden de meta.json's teruggelezen,
 zodat de galerij een herstart van de service overleeft.
 
-Standaard RealVisXL; IMAGEFUNN_MODEL kiest een andere standaard ("juggernaut", "pony", "flux", "zimage" of "fluxdev"). Een opdracht kan
+Standaard RealVisXL; IMAGEFUNN_MODEL kiest een andere standaard ("juggernaut", "cyberrealistic", "pony", "flux", "zimage" of "fluxdev"). Een opdracht kan
 zelf een beeldmodel vragen (Opdracht.beeldmodel), ook FLUX.1-schnell: dan wisselt de service van model.
 
 Starten (handmatig - ImageFunn.App doet dit zelf bij het opstarten):
@@ -67,7 +67,7 @@ UITVOER.mkdir(parents=True, exist_ok=True)
 # "realvis" (standaard): RealVisXL V5.0, een fotorealistische SDXL-variant. "juggernaut": JuggernautXL Ragnarok, ook fotorealistisch. "pony": Pony Diffusion V6 XL, voor anime, cartoon en strip.
 # "flux": FLUX.1-schnell (vraagt een Hugging Face-login). "zimage": Z-Image Turbo en "fluxdev": FLUX.1-dev, allebei als
 # GGUF (zie service_modellen.py).
-BEELDMODELLEN = ("realvis", "juggernaut", "pony", "flux", "zimage", "fluxdev")
+BEELDMODELLEN = ("realvis", "juggernaut", "cyberrealistic", "pony", "flux", "zimage", "fluxdev")
 
 
 def _beeldmodel(naam: str) -> str:
@@ -81,7 +81,14 @@ MODEL_KEUZE = _beeldmodel(os.environ.get("IMAGEFUNN_MODEL", "realvis"))
 # Juggernaut en RealVisXL zijn SDXL-modellen: dezelfde pijplijn, IP-Adapters en afmetingen, alleen met een ander
 # beeldnetwerk (UNet). FLUX is een eigen pijplijn: snel (4 stappen), maar zonder IP-Adapter en zonder bijsturen.
 # Welk model er draait kan per opdracht wisselen (Opdracht.beeldmodel); MODEL_KEUZE is alleen de standaard.
-SDXL_MODELLEN = ("juggernaut", "realvis", "pony")
+SDXL_MODELLEN = ("juggernaut", "realvis", "pony", "cyberrealistic")
+
+# "cyberrealistic": CyberRealistic XL v10.0 (Cyberdelia, fp16, 6,5 GB), een fotorealistisch SDXL-checkpoint van Civitai. Net als
+# Pony één los checkpoint (eigen tekstencoders en VAE), maar uit een gewone map: het is niet van Hugging Face. Binnenhalen
+# met download_cyberrealistic.py. Aanbevolen door de maker: DPM++ 2M SDE Karras, 30+ stappen, CFG 3 tot 5, clip skip 1.
+CYBERREALISTIC_BESTAND = (
+    Path(os.environ.get("IMAGEFUNN_CIVITAI_MAP", r"D:\AI\civitai")) / "CyberRealisticXLPlay_V10.0_FP16.safetensors"
+)
 
 # "pony": Pony Diffusion V6 XL, een SDXL-model voor getekende stijlen (anime, cartoon, strip). Het is een compleet
 # checkpoint (eigen tekstencoders en VAE) en staat vast op één versie in de Hugging Face-map.
@@ -108,8 +115,8 @@ def _pony_invoer(model: str, prompt: str, negatief: str | None) -> tuple[str, st
 
 
 def _guidance(model: str) -> float:
-    """Guidance: Juggernaut en RealVisXL werken het best rond 5, Pony rond 7."""
-    return 7.0 if model == "pony" else 5.0
+    """Guidance: Juggernaut en RealVisXL werken het best rond 5, CyberRealistic rond 4, Pony rond 7."""
+    return {"pony": 7.0, "cyberrealistic": 4.0}.get(model, 5.0)
 
 
 def _model_args(model: str) -> tuple[int, int, dict[str, Any]]:
@@ -197,7 +204,7 @@ class Opdracht(BaseModel):
     # In de modus "sleutelbeelden": elke scène loopt van zijn eigen sleutelbeeld naar dat van de volgende scène (begin-
     # en eindbeeld), zodat de scènes op elkaar aansluiten. De laatste scène heeft geen eindbeeld.
     naar_volgend: bool = True
-    # Welk beeldmodel: "juggernaut", "realvis", "pony", "flux", "zimage" of "fluxdev"; leeg = de standaard van de service.
+    # Welk beeldmodel: "juggernaut", "realvis", "cyberrealistic", "pony", "flux", "zimage" of "fluxdev"; leeg = de standaard van de service.
     # Bijsturen kan niet met FLUX.1-schnell (valt terug op RealVisXL); de cast-gelijkenis (IP-Adapter) werkt alleen met SDXL.
     beeldmodel: str = ""
     # Alleen bij soort "film":
@@ -415,16 +422,27 @@ def _laad_pijplijn(meld):
                     meld("Juggernaut niet beschikbaar - RealVisXL wordt gebruikt…")
             elif gevraagd == "pony":
                 meld("Beeldmodel laden (Pony Diffusion V6 XL)…")
+            elif gevraagd == "cyberrealistic":
+                if not CYBERREALISTIC_BESTAND.is_file():
+                    raise RuntimeError(
+                        f"CyberRealistic XL staat niet op schijf ({CYBERREALISTIC_BESTAND}). Haal het eerst binnen met "
+                        "download_cyberrealistic.py (vraagt een Civitai-sleutel in CIVITAI_TOKEN)."
+                    )
+                meld("Beeldmodel laden (CyberRealistic XL)…")
             else:
                 meld("Beeldmodel laden (RealVisXL)…")
 
             def bouw(**kw):
-                """De SDXL-pijplijn: Pony is één los checkpoint (met eigen tekstencoders en VAE), de rest komt uit RealVisXL."""
+                """De SDXL-pijplijn: Pony en CyberRealistic zijn één los checkpoint (met eigen tekstencoders en VAE), de rest komt uit RealVisXL."""
                 if gevraagd == "pony":
                     from huggingface_hub import hf_hub_download
 
                     pad = hf_hub_download(PONY_REPO, PONY_BESTAND, revision=modelversie.revisie(PONY_REPO))
                     return StableDiffusionXLPipeline.from_single_file(pad, config=sdxl, torch_dtype=torch.float16, **kw)
+                if gevraagd == "cyberrealistic":
+                    return StableDiffusionXLPipeline.from_single_file(
+                        str(CYBERREALISTIC_BESTAND), config=sdxl, torch_dtype=torch.float16, **kw
+                    )
                 return StableDiffusionXLPipeline.from_pretrained(
                     sdxl, torch_dtype=torch.float16, variant="fp16", revision=modelversie.revisie(sdxl), **kw
                 )
@@ -473,6 +491,9 @@ def _laad_pijplijn(meld):
                 ),
                 torch_dtype=torch.bfloat16,
                 revision=vast,
+                # De service draait offline (HF_HUB_OFFLINE). Zonder dit vraagt diffusers bij een netwerk in
+                # shards (zoals dit) eerst de bestandslijst bij Hugging Face op en stopt dan met OfflineModeIsEnabled.
+                local_files_only=True,
             )
             # T5 in 4-bit (niet 8-bit): een 8-bit model kan niet terug naar de CPU, bleef dan naast het
             # beeldnetwerk op de GPU staan en samen pasten die niet op 12 GB. 4-bit wisselt wel netjes.
@@ -486,7 +507,8 @@ def _laad_pijplijn(meld):
                 revision=vast,
             )
             pipe = FluxPipeline.from_pretrained(
-                repo, transformer=transformer, text_encoder_2=t5, torch_dtype=torch.bfloat16, revision=vast
+                repo, transformer=transformer, text_encoder_2=t5, torch_dtype=torch.bfloat16, revision=vast,
+                local_files_only=True,
             )
             pipe.enable_model_cpu_offload()
 
