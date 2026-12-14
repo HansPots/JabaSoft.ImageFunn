@@ -1,4 +1,4 @@
-# JabaSoft.ImageFunn (beeldservice) — regels voor lokale AI (Goose, Hermes)
+# JabaSoft.ImageFunn (beeldservice) — regels voor lokale AI (Hermes)
 
 Dit project hoort bij Jabasoft. De volledige regels staan in `C:\Repos\Jabasoft.Brug\AGENTS.md`; lees die
 eerst. Ze gelden hier ook, met deze verschillen:
