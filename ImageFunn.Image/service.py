@@ -60,7 +60,7 @@ sys.stderr.reconfigure(encoding="utf-8")
 app = FastAPI(title="ImageFunn Image Service")
 
 # Waar beelden, video's en films komen. De Brug geeft zijn gegevensmap mee (IMAGEFUNN_UITVOER, standaard
-# D:\JabasoftDeBrug\ImageFunn\uitvoer); zonder die variabele de map naast deze code, zoals voorheen.
+# C:\Ai\JabasoftDeBrug\ImageFunn\uitvoer); zonder die variabele de map naast deze code, zoals voorheen.
 UITVOER = Path(os.environ.get("IMAGEFUNN_UITVOER") or (Path(__file__).parent / "uitvoer"))
 UITVOER.mkdir(parents=True, exist_ok=True)
 
@@ -87,7 +87,7 @@ SDXL_MODELLEN = ("juggernaut", "realvis", "pony", "cyberrealistic")
 # Pony één los checkpoint (eigen tekstencoders en VAE), maar uit een gewone map: het is niet van Hugging Face. Binnenhalen
 # met download_cyberrealistic.py. Aanbevolen door de maker: DPM++ 2M SDE Karras, 30+ stappen, CFG 3 tot 5, clip skip 1.
 CYBERREALISTIC_BESTAND = (
-    Path(os.environ.get("IMAGEFUNN_CIVITAI_MAP", r"D:\AI\civitai")) / "CyberRealisticXLPlay_V10.0_FP16.safetensors"
+    Path(os.environ.get("IMAGEFUNN_CIVITAI_MAP", r"C:\Ai\civitai")) / "CyberRealisticXLPlay_V10.0_FP16.safetensors"
 )
 
 # "pony": Pony Diffusion V6 XL, een SDXL-model voor getekende stijlen (anime, cartoon, strip). Het is een compleet

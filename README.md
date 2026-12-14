@@ -19,7 +19,7 @@ WPF-app `ImageFunn.App` is op 10-12-2026 uit deze repo gehaald (staat nog in de 
 ## Starten
 
 De Brug start de beeldservice zelf (poort 5330) zodra de venv bestaat, en geeft zijn eigen uitvoermap mee via
-`IMAGEFUNN_UITVOER` (`D:\JabasoftDeBrug\ImageFunn\uitvoer`). Zonder die variabele schrijft de service naar
+`IMAGEFUNN_UITVOER` (`C:\Ai\JabasoftDeBrug\ImageFunn\uitvoer`). Zonder die variabele schrijft de service naar
 `ImageFunn.Image/uitvoer`.
 
 ## Python-omgeving (eenmalig)

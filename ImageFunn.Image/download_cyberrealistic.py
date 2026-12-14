@@ -5,7 +5,7 @@ De sleutel gaat alleen in de Authorization-header naar civitai.com, nooit in een
 
 Gebruik: .venv\\Scripts\\python.exe download_cyberrealistic.py
 Hervat een afgebroken download (.part) en controleert aan het eind de SHA256 van Civitai. Het bestand komt in
-D:\\AI\\civitai\\; de service gebruikt het pas nadat het model in service.py is toegevoegd.
+C:\\Ai\\civitai\\; de service gebruikt het pas nadat het model in service.py is toegevoegd.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ BESTAND = "CyberRealisticXLPlay_V10.0_FP16.safetensors"
 URL = "https://civitai.com/api/download/models/2840768?fileId=2727591"
 GROOTTE = int(6.46 * 1024**3)  # alleen voor de voortgang; de echte controle is de SHA256
 SHA256_BEGIN = "FD5E870B5BBCE4BD"  # het begin van de SHA256 die Civitai voor dit bestand opgeeft
-DOEL = Path(os.environ.get("IMAGEFUNN_CIVITAI_MAP", r"D:\AI\civitai"))
+DOEL = Path(os.environ.get("IMAGEFUNN_CIVITAI_MAP", r"C:\Ai\civitai"))
 
 
 def sha256(pad: Path) -> str:
