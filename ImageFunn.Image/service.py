@@ -67,7 +67,7 @@ UITVOER.mkdir(parents=True, exist_ok=True)
 # "realvis" (standaard): RealVisXL V5.0, een fotorealistische SDXL-variant. "juggernaut": JuggernautXL Ragnarok, ook fotorealistisch. "pony": Pony Diffusion V6 XL, voor anime, cartoon en strip.
 # "flux": FLUX.1-schnell (vraagt een Hugging Face-login). "zimage": Z-Image Turbo en "fluxdev": FLUX.1-dev, allebei als
 # GGUF (zie service_modellen.py).
-BEELDMODELLEN = ("realvis", "juggernaut", "cyberrealistic", "pony", "flux", "zimage", "fluxdev")
+BEELDMODELLEN = ("realvis", "juggernaut", "cyberrealistic", "pony", "realcartoonxlv3", "revanimated", "flux", "zimage", "fluxdev")
 
 
 def _beeldmodel(naam: str) -> str:
@@ -81,7 +81,7 @@ MODEL_KEUZE = _beeldmodel(os.environ.get("IMAGEFUNN_MODEL", "realvis"))
 # Juggernaut en RealVisXL zijn SDXL-modellen: dezelfde pijplijn, IP-Adapters en afmetingen, alleen met een ander
 # beeldnetwerk (UNet). FLUX is een eigen pijplijn: snel (4 stappen), maar zonder IP-Adapter en zonder bijsturen.
 # Welk model er draait kan per opdracht wisselen (Opdracht.beeldmodel); MODEL_KEUZE is alleen de standaard.
-SDXL_MODELLEN = ("juggernaut", "realvis", "pony", "cyberrealistic")
+SDXL_MODELLEN = ("juggernaut", "realvis", "pony", "cyberrealistic", "realcartoonxlv3")
 
 # "cyberrealistic": CyberRealistic XL v10.0 (Cyberdelia, fp16, 6,5 GB), een fotorealistisch SDXL-checkpoint van Civitai. Net als
 # Pony één los checkpoint (eigen tekstencoders en VAE), maar uit een gewone map: het is niet van Hugging Face. Binnenhalen
@@ -98,6 +98,17 @@ PONY_BESTAND = "ponyDiffusionV6XL_v6StartWithThisOne.safetensors"
 PONY_SCORE = "score_9, score_8_up, score_7_up"
 PONY_SCORE_NEGATIEF = "score_6, score_5, score_4"
 
+# \"realcartoonxlv3\": RealCartoon-XL v3 (7whitefire7, fp16 SDXL, ~6,6 GB), een semi-realistisch/anime-checkpoint met
+# sterke NSFW-ondersteuning. Los checkpoint (eigen tekstencoders en VAE) uit Civitai; binnenhalen met download_realcartoonxlv3.py.
+REALCARTOONXLV3_BESTAND = (
+    Path(os.environ.get("IMAGEFUNN_CIVITAI_MAP", r"C:\Ai\civitai")) / "RealCartoonXLV3.safetensors"
+)
+
+# \"revanimated\": ReV Animated V2 Rebirth (Zovya, fp16 SD 1.5, ~2 GB), een populair NSFW-model voor anime/semi-realistische
+# stijlen. Dit is geen SDXL maar een Stable Diffusion 1.5-checkpoint — het heeft een eigen tekstencoder en VAE nodig.
+REVANIMATED_BESTAND = (
+    Path(os.environ.get("IMAGEFUNN_CIVITAI_MAP", r"C:\Ai\civitai")) / "revAnimated_V2_Rebirth_fp16.safetensors"
+)
 
 def _pony_invoer(model: str, prompt: str, negatief: str | None) -> tuple[str, str | None]:
     """
@@ -115,8 +126,8 @@ def _pony_invoer(model: str, prompt: str, negatief: str | None) -> tuple[str, st
 
 
 def _guidance(model: str) -> float:
-    """Guidance: Juggernaut en RealVisXL werken het best rond 5, CyberRealistic rond 4, Pony rond 7."""
-    return {"pony": 7.0, "cyberrealistic": 4.0}.get(model, 5.0)
+    """Guidance: Juggernaut en RealVisXL werken het best rond 5, CyberRealistic rond 4, Pony rond 7. RealCartoon-XL v3 (SDXL) rond 5, ReV Animated (SD 1.5) rond 7."""
+    return {"pony": 7.0, "cyberrealistic": 4.0, "revanimated": 7.0}.get(model, 5.0 if model in SDXL_MODELLEN else 4.5)
 
 
 def _model_args(model: str) -> tuple[int, int, dict[str, Any]]:
